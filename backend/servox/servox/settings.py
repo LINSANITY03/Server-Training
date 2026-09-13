@@ -43,6 +43,11 @@ CORS_ALLOW_HEADERS = [
 ]
 ALLOWED_HOSTS = []
 
+# Django toolbar
+INTERNAL_IPS = [
+    "127.0.0.1",
+    "localhost",
+]
 
 # Application definition
 
@@ -59,6 +64,7 @@ INSTALLED_APPS = [
     "rest_framework_simplejwt",
     "authentication",
     "corsheaders",
+    "debug_toolbar",
 ]
 
 MIDDLEWARE = [
@@ -70,6 +76,8 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    # Django toolbar
+    "debug_toolbar.middleware.DebugToolbarMiddleware",
 ]
 
 ROOT_URLCONF = "servox.urls"

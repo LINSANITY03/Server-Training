@@ -17,6 +17,7 @@ Including another URLconf
 
 from django.contrib import admin
 from django.urls import path, include
+from debug_toolbar.toolbar import debug_toolbar_urls
 from drf_spectacular.views import (
     SpectacularAPIView,
     SpectacularSwaggerView,
@@ -49,4 +50,4 @@ urlpatterns = [
     path("api/token/verify/", CustomTokenVerifyView.as_view(), name="token_verify"),
     # Health
     path("healthz/status/", health_views.status_detail, name="health-status"),
-]
+] + debug_toolbar_urls()  # Django toolbar

@@ -259,12 +259,6 @@ class TrainingSessionViewSet(viewsets.ModelViewSet):
                         entry_id_str = _decode(entry_id)
                         yield f"id: {entry_id_str}\ndata: {payload}\n\n"
 
-                        # try:
-                        #     event_type = json.loads(payload).get("type")
-                        # except (TypeError, json.JSONDecodeError):
-                        #     event_type = None
-                        # if event_type in ("done", "error"):
-                        #     return  # terminal event — stop holding the connection open
             except GeneratorExit:
                 pass  # client disconnected; nothing to clean up, no pubsub to close
 

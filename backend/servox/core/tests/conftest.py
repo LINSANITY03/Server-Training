@@ -20,22 +20,27 @@ def superuser():
         username="testuser", password="testpass123", is_staff=True, is_superuser=True
     )
 
+
 @pytest.fixture
 def other_user():
-    return User.objects.create_user(username="someone-else", password="pw", is_staff=True, is_superuser=True
+    return User.objects.create_user(
+        username="someone-else", password="pw", is_staff=True, is_superuser=True
     )
- 
+
+
 @pytest.fixture
 def authenticated_client(superuser):
     client = APIClient()
     client.force_authenticate(user=superuser)
     return client
 
+
 @pytest.fixture
 def other_authenticated_client(other_user):
     client = APIClient()
     client.force_authenticate(user=other_user)
     return client
+
 
 @pytest.fixture
 def provider():
