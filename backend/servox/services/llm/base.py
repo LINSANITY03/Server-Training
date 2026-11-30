@@ -20,3 +20,11 @@ class LLMProvider(ABC):
     @abstractmethod
     def structured_chat(self, messages: list[ChatMessage], schema: dict) -> dict:
         """Return a parsed JSON object matching schema."""
+
+    @property
+    def generation_metadata(self) -> dict:
+        """
+        Return metadata from the most recent streaming generation.
+        Providers should override this property.
+        """
+        return {}

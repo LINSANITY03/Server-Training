@@ -287,7 +287,7 @@ class ConversationTurn(models.Model):
 
     @classmethod
     @transaction.atomic
-    def create_assistant_message(cls, session, content, in_reply_to=None, step=None):
+    def create_assistant_message(cls, session, content, in_reply_to=None, step=None, metadata=None):
         session = TrainingSession.objects.select_for_update().get(pk=session.pk)
         last_index = (
             cls.objects.filter(session=session)
@@ -302,6 +302,7 @@ class ConversationTurn(models.Model):
             role=ActorType.AI,
             step=step,
             in_reply_to=in_reply_to,
+            metadata=metadata
         )
 
 

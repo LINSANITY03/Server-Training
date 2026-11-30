@@ -5,6 +5,7 @@ from core.models import (
     ConversationTurn,
     GuestProfile,
     Scenario,
+    ScenarioStep,
     TrainingSession,
 )
 
@@ -43,3 +44,5 @@ class ConversationAdmin(admin.ModelAdmin):
         "latency_ms",
         "created_at",
     )
+
+admin.site.register(ScenarioStep)

@@ -2,7 +2,7 @@ from django.http import StreamingHttpResponse
 from rest_framework import viewsets, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.permissions import IsAdminUser, IsAuthenticated
+from rest_framework.permissions import IsAdminUser, IsAuthenticated, BasePermission
 from drf_spectacular.utils import extend_schema, extend_schema_view
 from services.redis_cache import RedisClient
 from core.serializer import (
@@ -30,7 +30,10 @@ TAG_SESSION = ["Session"]
 TAG_GUEST_PROFILE = ["GuestProfile"]
 TAG_CONVERSATION = ["Conversation"]
 
-
+class IsTrainingSessionOwner(BasePermission):
+    def has_object_permission(self, request, view, obj):
+        return obj.user_id == request.user.id
+    
 @extend_schema_view(
     list=extend_schema(
         summary="List Allergy Types",
@@ -125,7 +128,7 @@ class ScenarioViewSet(viewsets.ModelViewSet):
 class TrainingSessionViewSet(viewsets.ModelViewSet):
     lookup_field = "uuid"
     lookup_url_kwarg = "uuid"
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated, IsTrainingSessionOwner,]
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):

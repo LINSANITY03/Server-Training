@@ -60,9 +60,19 @@ class TrainingSessionCreateSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         guest_data = validated_data.pop("guest_profile")
         allergies = guest_data.pop("allergies")
+        scenario = validated_data["scenario"]
 
+        # Get the first step of the selected scenario.
+        first_step = scenario.steps.order_by("sequence").first()
+
+        if first_step is None:
+            raise serializers.ValidationError({
+                "scenario": "The selected scenario does not have any steps configured."
+            })
+        
         session = TrainingSession.objects.create(
             user=self.context["request"].user,
+            current_step=first_step,
             **validated_data,
         )
 

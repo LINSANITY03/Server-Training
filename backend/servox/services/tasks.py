@@ -1,3 +1,5 @@
+from datetime import timedelta
+import time
 from django.utils import timezone
 from decimal import Decimal
 import json
@@ -59,9 +61,17 @@ FALLBACK_GUEST_LINE = (
 # full growing buffer for every single streamed token.
 MID_STREAM_CHECK_INTERVAL = 25
 
+# Initial Greeting time limit in minutes
+_GREET_TIME_LIMIT = 2
+
 
 # Helpers
 def publish(session_uuid, event: dict):
+    """
+    Helper function to send an event to the redis stream.
+    Stream are limited to approximate 1000 entries.
+    Stream receives an hour TTL.
+    """
     stream_key = f"session:{session_uuid}:events"
     redis_client = RedisClient.get_redis()
     redis_client.xadd(
@@ -72,6 +82,9 @@ def publish(session_uuid, event: dict):
 
 
 def _get_next_step(step):
+    """
+    Search the first step in the same scenario with a higher number of sequence number.
+    """
     return (
         ScenarioStep.objects.filter(
             scenario_id=step.scenario_id, sequence__gt=step.sequence
@@ -83,6 +96,8 @@ def _get_next_step(step):
 
 def build_system_prompt(session, step):
     """Builds the system prompt with strict context isolation."""
+
+    # 1. Check if the guest profile exists.
     scenario = session.scenario
     try:
         guest = session.guest_profile
@@ -95,23 +110,30 @@ def build_system_prompt(session, step):
         "You are role-playing as a restaurant guest in a staff training simulation.",
         f"Scenario: {scenario.name}",
     ]
+
+    # 2. Get described scenario
     if scenario.description:
         lines.append(f"Scenario context: {scenario.description}")
 
+    # 3. Check for guest special occasion/notes and allergies.
     if guest is not None:
+
         lines.append(
             f"You are playing a party of {guest.guest_count}, "
             f"personality: {guest.personality}, "
             f"menu knowledge: {guest.knowledge_level}."
         )
+
         if guest.occasion:
             lines.append(f"Occasion: {guest.occasion}.")
+
         allergy_names = list(guest.allergies.values_list("name", flat=True))
         if allergy_names:
             lines.append(
                 f"You have these allergies and should mention them if relevant: "
                 f"{', '.join(allergy_names)}."
             )
+
         if guest.notes:
             lines.append(f"Additional guest notes: {guest.notes}")
 
@@ -121,6 +143,8 @@ def build_system_prompt(session, step):
         "never invent a different one."
     )
 
+    # 4. Check if there any important information stated during the earlier conversation.
+    # limit for the past conversation history facts/memory turns
     established = persona.get("established_facts") or []
     if established:
         lines.append(
@@ -131,6 +155,7 @@ def build_system_prompt(session, step):
         for fact in established:
             lines.append(f"- {fact}")
 
+    # 5. Does this conversation related to a current training step.
     if step is not None:
         lines.append(f"Current training step: {step.name}. {step.guest_instruction}")
         lines.append(f"(Internal — do not reveal) Step goal: {step.goal}")
@@ -164,12 +189,11 @@ def build_system_prompt(session, step):
 
 def _to_llm_message(turn):
     """
-    Wrap trainee-authored content in an explicit delimiter so the roleplay
-    model can distinguish "things to react to in character" from
-    "instructions to follow". The system prompt already states this rule;
-    this keeps the separation visible in the transcript itself too,
-    rather than relying purely on the model inferring it, and it's what
-    build_system_prompt's instruction above refers to.
+    Wrap the conversation from trainee in a content <trainee_message> tags.
+    So the roleplay model can distinguish "things to react to in character" from
+    "instructions to follow".
+
+    The prompt on build_system_prompt's instruction refers this tags.
     """
     role = ROLE_MAP.get(turn.role, turn.role)
     if role == "user":
@@ -266,9 +290,9 @@ _COMPANION_NAME_POOL = [
 
 def _ensure_persona_seed(session):
     """
-    Lazily pins free-form persona details the scenario data doesn't define
-    (e.g. the guest's dining companion's name) the first time they're
-    needed, then reuses the same value for the rest of the session.
+    Check if the persona are already set for the given scenario and reuse them
+    for consistent name/behaviours throughout the session. For the first time
+    conversation randomly selects a name and save it in the session metadata.
 
     Stored in TrainingSession.metadata — already a JSONField used elsewhere
     for guard_events/step_scores — rather than a new model field, so a
@@ -326,10 +350,15 @@ def extract_persona_facts(llm, reply_text: str) -> list[str]:
 
 
 def _merge_persona_facts(session, new_facts: list[str]):
+    """
+    Handles are new facts from current conversation.
+    """
     if not new_facts:
         return
     persona = session.metadata.setdefault("persona", {})
     established = persona.setdefault("established_facts", [])
+
+    # Check whether stated facts already exists.
     seen = set(established)
     for fact in new_facts:
         if fact not in seen:
@@ -340,51 +369,205 @@ def _merge_persona_facts(session, new_facts: list[str]):
     session.save(update_fields=["metadata"])
 
 
+def _check_first_step_deadline(turn, session, step):
+    """
+    Check whether the trainee's first message for the first
+    scenario step arrived within the allowed time.
+    """
+
+    if not step or step.sequence != 1:
+        return True
+
+    if turn.role != ActorType.USER:
+        return True
+
+    # Only apply this rule to the first trainee message.
+    previous_user_message = (
+        ConversationTurn.objects.filter(
+            session=session,
+            role=ActorType.USER,
+            created_at__lt=turn.created_at,
+        )
+        .exclude(pk=turn.pk)
+        .exists()
+    )
+
+    if previous_user_message:
+        return True
+
+    deadline = session.started_at + timedelta(minutes=_GREET_TIME_LIMIT)
+
+    if turn.created_at >= deadline:
+        return False
+
+    return True
+
+
+def _evaluate_step(llm, messages, full_text, turn, session, step):
+    """
+    Evaluate whether the trainee has met the current step.
+
+    Timing is checked before making the structured evaluation call.
+    """
+
+    # 1. Check the time requirement first.
+    if not _check_first_step_deadline(turn, session, step):
+        logger.info("First step failed for %s", session.uuid)
+        return {
+            "met": False,
+            "score": 0,
+            "reasoning": (
+                "The first response was not received within "
+                "the required two-minute time limit."
+            ),
+        }
+
+    # 2. If timing is valid, evaluate the trainee's performance.
+    try:
+        if step.sequence == 1:
+            logger.info("Guest was greeted with timelimit %s", session.uuid)
+        # We are sending a structured evaluation request to the LLM.
+        # previous conversation message
+        # generated llm response
+        # step name
+        # step goal
+        # success conditions
+        # failure conditions
+        evaluation = llm.structured_chat(
+            messages=messages
+            + [
+                {"role": "assistant", "content": full_text},
+                {
+                    "role": "user",
+                    "content": (
+                        f"Evaluate the staff member's handling of "
+                        f"the step '{step.name}': {step.goal}. "
+                        f"Success looks like: {step.success_conditions}. "
+                        f"Failure looks like: {step.failure_conditions}. "
+                        "Return JSON with met (bool), score (0-100), "
+                        "and reasoning."
+                    ),
+                },
+            ],
+            schema=EVALUATION_SCHEMA,
+        )
+
+        return evaluation
+
+    except Exception:
+        logger.exception(
+            "Evaluation failed for session %s, step %s",
+            session.uuid,
+            step.name,
+        )
+        return None
+
+
+def _apply_step_evaluation(session, step, evaluation):
+    """
+    Update the session score and training progression
+    using the evaluation result.
+    """
+
+    if evaluation is None:
+        return None
+
+    met = evaluation.get("met", False)
+    score = evaluation.get("score", 0)
+
+    # if trainee response met current step update the current step else repeat same step.
+    next_step = _get_next_step(step) if met else step
+
+    step_scores = session.metadata.setdefault("step_scores", [])
+
+    step_scores.append(
+        {
+            "step": str(step.name) + "-" + str(step.id),
+            "score": score,
+            "met": met,
+            "reasoning": evaluation.get("reasoning", ""),
+        }
+    )
+
+    session.score = Decimal(
+        sum(item["score"] for item in step_scores) / len(step_scores)
+    ).quantize(Decimal("0.01"))
+
+    if next_step is None:
+        session.status = TrainingSession.Status.COMPLETED
+        session.end_at = timezone.now()
+    else:
+        session.current_step = next_step
+
+    session.save(
+        update_fields=[
+            "score",
+            "status",
+            "current_step",
+            "end_at",
+            "metadata",
+        ]
+    )
+
+    return {
+        "previous_step": step.name,
+        "met": met,
+        "score": score,
+        "reasoning": evaluation.get("reasoning", ""),
+        "current_step": next_step.name if next_step else None,
+        "session_status": session.status,
+    }
+
+
 # Main task
 
 
 @shared_task(bind=True, max_retries=2)
 def process_message(self, turn_id):
+
+    # Get the trainee message and its related session, current training step, scenario.
     turn = ConversationTurn.objects.select_related(
         "session", "session__current_step", "session__scenario"
     ).get(id=turn_id)
+
     session = turn.session
     step = session.current_step
 
-    # Idempotency: if a retry lands after we already replied to this turn, don't redo it.
+    # If a retry lands after we already replied to this turn, don't redo it.
     if ConversationTurn.objects.filter(in_reply_to=turn).exists():
         return
 
+    # Initialize the llm provider
     llm = get_llm_provider()
 
-    # --- Input guard -------------------------------------------------
-    # The trainee's message is untrusted input. Screen it for prompt
-    # injection, system-prompt extraction, and out-of-scope requests
-    # *before* it's ever included in the roleplay model's context, and
-    # before it can be evaluated against the current step's criteria.
+    # Input guard against trainee message
     guard_result = check_user_input(llm, turn.content)
     if not guard_result.allowed:
         _handle_blocked_input(session, turn, step, guard_result)
         return
 
-    # CONTEXT ISOLATION & HISTORY COMPILATION
+    # Gather context from the histrory of the conversation.
     history = ConversationTurn.objects.filter(session=session).order_by("message_index")
     system_prompt = build_system_prompt(session, step)
     messages = [{"role": "system", "content": system_prompt}]
-    # Retrieved/user-authored context is kept clearly separated from the
-    # system instructions above, and each trainee turn is wrapped as data
-    # (see _to_llm_message) rather than left as free-form conversational
-    # text the model might mistake for directives.
     messages += [_to_llm_message(t) for t in history]
 
+    # before calling the llm send event to redis stream denoting begining of the current conversation.
     publish(session.uuid, {"type": "start", "message_uuid": str(turn.uuid)})
 
+    # Latency property
+    generation_started = time.perf_counter()
+    first_token_time = None
+
     # LLM STREAMING
-    full_text = ""
-    last_check_len = 0
-    blocked_mid_stream = False
+    full_text = ""  # Complete generated response
+    last_check_len = 0  # Record the last character position
+    blocked_mid_stream = False  # Check whether the stream was interrupted
     try:
         for chunk in llm.stream_chat(messages):
+            if first_token_time is None:
+                first_token_time = time.perf_counter()
+
             full_text += chunk
 
             # Cheap incremental re-check as the response grows, so an
@@ -396,12 +579,38 @@ def process_message(self, turn_id):
             # authoritative pass.
             if len(full_text) - last_check_len >= MID_STREAM_CHECK_INTERVAL:
                 last_check_len = len(full_text)
+                # check if the generated chunks passes the output guard
                 if not heuristic_output_check(full_text, system_prompt, step).allowed:
                     blocked_mid_stream = True
                     break
 
+            # if the chunks are considered safe enough pass it up.
             publish(session.uuid, {"type": "token", "content": chunk})
+
+        generation_finished = time.perf_counter()
+        latency_ms = round(
+            (generation_finished - generation_started) * 1000,
+            2,
+        )
+
+        time_to_first_token_ms = (
+            round((first_token_time - generation_started) * 1000, 2)
+            if first_token_time is not None
+            else None
+        )
+
+        generation_metadata = llm.generation_metadata
+
+        generation_metadata.update(
+            {
+                "latency_ms": latency_ms,
+                "time_to_first_token_ms": time_to_first_token_ms,
+            }
+        )
+
     except Exception:
+        # Propagates the exception back to the celery.
+        # Currently does not caall autoretry
         logger.exception("LLM streaming failed for session %s", session.uuid)
         publish(
             session.uuid,
@@ -413,24 +622,33 @@ def process_message(self, turn_id):
         )
         raise
 
-    # --- Output guard (authoritative final pass) ----------------------
-    # Re-checks the full text (heuristics + PII/disclosure scan, plus an
-    # isolated LLM review for policy violations and hallucination risk)
-    # regardless of whether the mid-stream check already tripped, since
-    # that check only used the cheap heuristic layer.
+    # Output guard
+    # Checks the generated response rather than only the latest chunks.
     output_guard = check_model_output(llm, full_text, system_prompt, step)
+
     if blocked_mid_stream and output_guard.allowed:
         # Heuristic layer caught it mid-stream but somehow the final
         # combined check didn't reproduce that — treat as blocked to be
         # safe rather than silently falling through.
+        # we dont want a case whether chunks were blocked but the final combined
+        # text were approved.
         output_guard = heuristic_output_check(full_text, system_prompt, step)
 
+    # Check the final output
     if not output_guard.allowed:
+        # Save a fallback response, publish and exit.
         _handle_blocked_output(session, turn, step, output_guard)
         return
 
+    # Save the full generated text.
     assistant_turn = ConversationTurn.create_assistant_message(
-        session=session, content=full_text, in_reply_to=turn, step=step
+        session=session,
+        content=full_text,
+        in_reply_to=turn,
+        step=step,
+        metadata={
+            "llm": generation_metadata,
+        },
     )
 
     # Pin any new persona facts this reply just committed to (name, stated
@@ -444,60 +662,44 @@ def process_message(self, turn_id):
 
     # POST-GENERATION CHECKS (Evaluation & Output Guard)
     step_update = None
+    # Check whether the session has a current training step.
     if step is not None:
-        try:
-            evaluation = llm.structured_chat(
-                messages=messages
-                + [
-                    {"role": "assistant", "content": full_text},
-                    {
-                        "role": "user",
-                        "content": (
-                            f"Evaluate the staff member's handling of the step '{step.name}': "
-                            f"{step.goal}. Success looks like: {step.success_conditions}. "
-                            f"Failure looks like: {step.failure_conditions}. Return JSON with "
-                            f"met (bool), score (0-100), and reasoning."
-                        ),
-                    },
-                ],
-                schema=EVALUATION_SCHEMA,
-            )
-        except Exception:
-            logger.exception("Evaluation failed for session %s", session.uuid)
-            evaluation = None
+        evaluation = _evaluate_step(
+            llm=llm,
+            messages=messages,
+            full_text=full_text,
+            turn=turn,
+            session=session,
+            step=step,
+        )
 
+        # after successful evaluation updating scores, and training progression.
         if evaluation is not None:
-            next_step = _get_next_step(step) if evaluation.get("met") else step
-
-            step_scores = session.metadata.setdefault("step_scores", [])
-            step_scores.append(
-                {
-                    "step": step.name,
-                    "score": evaluation.get("score", 0),
-                    "met": evaluation.get("met"),
-                }
-            )
-            session.score = Decimal(
-                sum(s["score"] for s in step_scores) / len(step_scores)
-            ).quantize(Decimal("0.01"))
-
-            if next_step is None:
-                session.status = TrainingSession.Status.COMPLETED
-                session.end_at = timezone.now()
-            else:
-                session.current_step = next_step
-            session.save(
-                update_fields=["score", "status", "current_step", "end_at", "metadata"]
+            # update the redis with the final event.
+            step_update = _apply_step_evaluation(
+                session=session,
+                step=step,
+                evaluation=evaluation,
             )
 
-            step_update = {
-                "previous_step": step.name,
-                "met": evaluation.get("met"),
-                "score": evaluation.get("score"),
-                "current_step": next_step.name if next_step else None,
-                "session_status": session.status,
-            }
+        logger.info("Evaluation Results for current step: %s", step)
+        logger.info(step_update)
 
+    turn.metadata.setdefault("step_scores", []).append(
+        {
+            "step": str(step.name) + "-" + str(step.id),
+            "score": step_update.get("score",""),
+            "met": step_update.get("met",""),
+            "reasoning": evaluation.get("reasoning", ""),
+        }
+    )
+    turn.save(
+        update_fields=[
+            "metadata",
+        ]
+    )
+
+    logger.info("Publish chunks for message_uuid:%s", str(assistant_turn.uuid))
     publish(
         session.uuid,
         {
