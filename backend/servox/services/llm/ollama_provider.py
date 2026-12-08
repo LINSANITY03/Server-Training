@@ -14,13 +14,13 @@ class OllamaProvider(LLMProvider):
     @property
     def generation_metadata(self):
         return self._generation_metadata.copy()
-    
+
     @staticmethod
     def _ns_to_ms(value):
         if value is None:
             return None
         return round(value / 1_000_000, 2)
-    
+
     def stream_chat(self, messages):
         # Reset metadata for every generation.
         self._generation_metadata = {
@@ -66,9 +66,7 @@ class OllamaProvider(LLMProvider):
                 try:
                     chunk = json.loads(line)
                 except json.JSONDecodeError:
-                    logger.warning(
-                        "Skipping malformed Ollama chunk: %r", line
-                    )
+                    logger.warning("Skipping malformed Ollama chunk: %r", line)
                     continue
 
                 if content := chunk.get("message", {}).get("content"):
@@ -99,15 +97,11 @@ class OllamaProvider(LLMProvider):
                             "total_duration": self._ns_to_ms(
                                 chunk.get("total_duration")
                             ),
-                            "load_duration": self._ns_to_ms(
-                                chunk.get("load_duration")
-                            ),
+                            "load_duration": self._ns_to_ms(chunk.get("load_duration")),
                             "prompt_eval_duration": self._ns_to_ms(
                                 chunk.get("prompt_eval_duration")
                             ),
-                            "eval_duration": self._ns_to_ms(
-                                chunk.get("eval_duration")
-                            ),
+                            "eval_duration": self._ns_to_ms(chunk.get("eval_duration")),
                         },
                     }
                     break
@@ -130,7 +124,7 @@ class OllamaProvider(LLMProvider):
             resp.raise_for_status()
 
             return json.loads(resp.json()["message"]["content"])
-        
+
         except (requests.RequestException, KeyError, json.JSONDecodeError) as exc:
             logger.exception("Ollama structured_chat failed")
             raise LLMProviderError(

@@ -688,8 +688,8 @@ def process_message(self, turn_id):
     turn.metadata.setdefault("step_scores", []).append(
         {
             "step": str(step.name) + "-" + str(step.id),
-            "score": step_update.get("score",""),
-            "met": step_update.get("met",""),
+            "score": step_update.get("score", ""),
+            "met": step_update.get("met", ""),
             "reasoning": evaluation.get("reasoning", ""),
         }
     )

@@ -66,10 +66,12 @@ class TrainingSessionCreateSerializer(serializers.ModelSerializer):
         first_step = scenario.steps.order_by("sequence").first()
 
         if first_step is None:
-            raise serializers.ValidationError({
-                "scenario": "The selected scenario does not have any steps configured."
-            })
-        
+            raise serializers.ValidationError(
+                {
+                    "scenario": "The selected scenario does not have any steps configured."
+                }
+            )
+
         session = TrainingSession.objects.create(
             user=self.context["request"].user,
             current_step=first_step,

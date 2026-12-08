@@ -45,4 +45,5 @@ class ConversationAdmin(admin.ModelAdmin):
         "created_at",
     )
 
+
 admin.site.register(ScenarioStep)
